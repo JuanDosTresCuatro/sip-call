@@ -20,7 +20,7 @@
 #include "esp_wifi.h"
 #include "esp_system.h"
 #include "esp_event.h"
-#include "esp_event_loop.h"
+#include "esp_netif.h"
 #include "nvs_flash.h"
 
 #include "sip_client/lwip_udp_client.h"
@@ -72,66 +72,75 @@ static std::string ip_to_string(const ip4_addr_t *ip)
 //     return ip_to_string(gateway);
 // }
 
-//rozwiazanie ip bramy zamiast srv ~sikor
+// Get SIP server IP address from configuration
 static std::string get_srv_ip_address()
 {
     return CONFIG_SIP_SERVER_IP;
 }
 
-static std::string get_local_ip_address(const system_event_sta_got_ip_t *got_ip)
+// Extract local IP address from IP event
+static std::string get_local_ip_address(const ip_event_got_ip_t *got_ip)
 {
-    const ip4_addr_t *local_addr = &got_ip->ip_info.ip;
-    return ip_to_string(local_addr);
+    return ip_to_string(&got_ip->ip_info.ip);
 }
 
-static esp_err_t event_handler(void *ctx, system_event_t *event)
+// WiFi event handler for station mode
+static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
-    switch(event->event_id) {
-    case SYSTEM_EVENT_STA_START:
-        esp_wifi_connect();
-        break;
-    case SYSTEM_EVENT_STA_GOT_IP:
-    {
-        system_event_sta_got_ip_t *got_ip = &event->event_info.got_ip;
-        /* tutaj problem z ip bramy zamiast srv ~sikor 
-        client.set_server_ip(get_gw_ip_address(got_ip));*/
+    if (event_base == WIFI_EVENT) {
+        if (event_id == WIFI_EVENT_STA_START) {
+            esp_wifi_connect();
+        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            esp_wifi_connect();
+            xEventGroupClearBits(wifi_event_group, CONNECTED_BIT);
+            ESP_LOGD(TAG, "WiFi disconnected");
+        }
+    }
+}
+
+// IP event handler for IP assignment
+static void ip_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+{
+    if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         client.set_server_ip(get_srv_ip_address());
-        client.set_my_ip(get_local_ip_address(got_ip));
+        client.set_my_ip(get_local_ip_address(event));
         xEventGroupSetBits(wifi_event_group, CONNECTED_BIT);
+        ESP_LOGI(TAG, "Got IP address: " IPSTR, IP2STR(&event->ip_info.ip));
     }
-    break;
-    case SYSTEM_EVENT_STA_DISCONNECTED:
-        /* This is a workaround as ESP32 WiFi libs don't currently auto-reassociate. */
-        esp_wifi_connect();
-        xEventGroupClearBits(wifi_event_group, CONNECTED_BIT);
-        break;
-    default:
-        break;
-    }
-    return ESP_OK;
 }
 
 static void initialize_wifi(void)
 {
-    tcpip_adapter_init();
-    wifi_event_group = xEventGroupCreate();
-    ESP_ERROR_CHECK( esp_event_loop_init(event_handler, NULL) );
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK( esp_wifi_init(&cfg) );
-    ESP_ERROR_CHECK( esp_wifi_set_storage(WIFI_STORAGE_RAM) );
+    // Initialize TCP/IP stack
+    ESP_ERROR_CHECK(esp_netif_init());
 
-    wifi_config_t wifi_config;
-    memset(&wifi_config, 0 , sizeof (wifi_config));
-    strncpy((char*)wifi_config.sta.ssid, CONFIG_WIFI_SSID, sizeof(wifi_config.sta.ssid));
-    strncpy((char*)wifi_config.sta.password, CONFIG_WIFI_PASSWORD, sizeof(wifi_config.sta.password));
+    // Create event loop
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    
+    // Create WiFi station interface
+    esp_netif_create_default_wifi_sta();
+
+    // WiFi configuration
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    // Register WiFi event handlers
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, nullptr));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &ip_event_handler, nullptr));
+
+    // Configure WiFi
+    wifi_config_t wifi_config = {};
+    strncpy((char *)wifi_config.sta.ssid, CONFIG_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, CONFIG_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
     wifi_config.sta.bssid_set = false;
 
-    ESP_LOGI(TAG, "Setting WiFi configuration SSID %s...", wifi_config.sta.ssid);
-    ESP_ERROR_CHECK( esp_wifi_set_mode(WIFI_MODE_STA) );
-    ESP_ERROR_CHECK( esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_config) );
-    ESP_ERROR_CHECK( esp_wifi_start() );
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "esp_wifi_set_ps().");
+    ESP_LOGI(TAG, "WiFi initialization complete with SSID: %s", wifi_config.sta.ssid);
+    ESP_LOGI(TAG, "Setting power save mode...");
     esp_wifi_set_ps(DEFAULT_PS_MODE);
 }
 
@@ -141,7 +150,7 @@ static void sip_task(void *pvParameters)
 {
     for(;;)
     {
-        // Wait for wifi connection
+        // Wait for WiFi connection
         xEventGroupWaitBits(wifi_event_group, CONNECTED_BIT, false, true, portMAX_DELAY);
 
         if (!client.is_initialized())
@@ -151,12 +160,11 @@ static void sip_task(void *pvParameters)
             if (!result)
             {
                 ESP_LOGI(TAG, "Waiting to try again...");
-                vTaskDelay(2000 / portTICK_RATE_MS);
+                vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
 
             client.set_event_handler([](const SipClientEvent& event) {
-
                switch (event.event)
                {
                case SipClientEvent::Event::CALL_START:
@@ -169,7 +177,7 @@ static void sip_task(void *pvParameters)
                case SipClientEvent::Event::CALL_END:
                    ESP_LOGI(TAG, "Call end");
                    button_input_handler.call_end();
-                   vTaskDelay(500 / portTICK_RATE_MS);
+                   vTaskDelay(pdMS_TO_TICKS(500));
                    i2s_pause();
                    break;
                case SipClientEvent::Event::BUTTON_PRESS:
@@ -185,13 +193,22 @@ static void sip_task(void *pvParameters)
 
 extern "C" void app_main(void)
 {
-    nvs_flash_init();
+    // Initialize NVS
+    ESP_ERROR_CHECK(nvs_flash_init());
+    
+    // Create WiFi event group
+    wifi_event_group = xEventGroupCreate();
+    
+    // Initialize WiFi
     initialize_wifi();
 
+    // Seed random number generator
     std::srand(esp_random());
-    xTaskCreate(&sip_task, "sip_task", 4096, NULL, 5, NULL);
+    
+    // Create SIP client task
+    xTaskCreate(&sip_task, "sip_task", 4096, nullptr, 5, nullptr);
 
-    //blocks forever
+    // Run button input handler (blocks forever)
     button_input_handler.run();
 }
 

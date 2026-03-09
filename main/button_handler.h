@@ -111,7 +111,7 @@ private:
     static void int_handler(void *args) {
         ButtonInputHandlerT* obj  = static_cast<ButtonInputHandlerT*>(args);
         Event event = Event::BUTTON_PRESS;
-        xQueueSendToBackFromISR(obj->m_queue, &event, NULL);
+        xQueueSendToBackFromISR(obj->m_queue, &event, nullptr);
     }
 
     sml::sm<dependencies<SipClientT>> m_sm;

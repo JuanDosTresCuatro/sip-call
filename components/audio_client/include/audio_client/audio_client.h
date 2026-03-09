@@ -55,7 +55,7 @@ int32_t chcopy(int16_t samp)
     return sample;
 }
 
-// audio config
+// Audio configuration
 #define SAMPLE_RATE 8000
 #define BITS_PER_SAMPLE 16
 #define BUFF_COU 8
@@ -64,7 +64,21 @@ int32_t chcopy(int16_t samp)
 #define MIC I2S_NUM_0
 #define SPK I2S_NUM_1
 
-// do not wait longer than the duration of the buffer
+// I2S buffer and status management
+uint8_t transmitBuffer[AUDIO_BUFFER_LEN];
+int32_t TXaudioBuffer[AUDIO_BUFFER_LEN];
+std::deque<rtpBuffor> RXaudioBuffer;
+
+bool RXbufferRendered = false;
+bool TXbufferRendered = false;
+bool i2sInitialized = false;
+bool i2sPaused = false;
+
+// RTP Payload Types audio codec
+// 0 = PCMU (u-law), 8 = PCMA (a-law)
+int audio_codec = -1;
+
+// Buffer timing calculations
 uint8_t buf_bytes_per_sample = (BITS_PER_SAMPLE / 8);
 uint32_t num_samples = BUFF_LEN / buf_bytes_per_sample / CHANNELS;
 TickType_t max_wait_spk = SAMPLE_RATE / num_samples / 4;
@@ -88,54 +102,66 @@ void i2s_resume()
     }
 }
 
-// i2s init
+// I2S initialization
 void i2s_init()
 {
     if (!i2sInitialized) {
-        i2s_config_t i2s_config_in = {};
-        i2s_config_in.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX); // Only RX
-        i2s_config_in.sample_rate = SAMPLE_RATE;
-        i2s_config_in.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
-        i2s_config_in.channel_format = I2S_CHANNEL_FMT_ONLY_RIGHT; //1-channel
-        i2s_config_in.communication_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB);
-        i2s_config_in.dma_buf_count = BUFF_COU * 2;
-        i2s_config_in.dma_buf_len = BUFF_LEN;
-        i2s_config_in.use_apll = false;
-        i2s_config_in.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1; //Interrupt level 1
+        // Configure microphone (I2S input)
+        i2s_config_t i2s_config_in = {
+            .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+            .sample_rate = SAMPLE_RATE,
+            .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+            .channel_format = I2S_CHANNEL_FMT_ONLY_RIGHT,
+            .communication_format = I2S_COMM_FORMAT_I2S,
+            .dma_buf_count = BUFF_COU * 2,
+            .dma_buf_len = BUFF_LEN,
+            .use_apll = false,
+            .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+            .tx_desc_auto_clear = false,
+            .fixed_mclk = 0
+        };
+        
         i2s_pin_config_t pin_config_in = {
             .bck_io_num = GPIO_NUM_12,
             .ws_io_num = GPIO_NUM_15,
-            .data_out_num = -1, //Not used
+            .data_out_num = -1,  // Not used for microphone
             .data_in_num = GPIO_NUM_13
         };
-        esp_err_t err1 = i2s_driver_install(MIC, &i2s_config_in, 0, NULL);
+
+        esp_err_t err1 = i2s_driver_install(MIC, &i2s_config_in, 0, nullptr);
         esp_err_t err2 = i2s_set_pin(MIC, &pin_config_in);
 
-        i2s_config_t i2s_config_out = {};
-        i2s_config_out.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX); // Only TX
-        i2s_config_out.sample_rate = SAMPLE_RATE;
-        i2s_config_out.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
-        i2s_config_out.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT; //2-channels
-        i2s_config_out.communication_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB);
-        i2s_config_out.dma_buf_count = BUFF_COU;
-        i2s_config_out.dma_buf_len = BUFF_LEN;
-        i2s_config_out.use_apll = false;
-        i2s_config_out.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1; //Interrupt level 1
+        // Configure speaker (I2S output)
+        i2s_config_t i2s_config_out = {
+            .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+            .sample_rate = SAMPLE_RATE,
+            .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+            .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+            .communication_format = I2S_COMM_FORMAT_I2S,
+            .dma_buf_count = BUFF_COU,
+            .dma_buf_len = BUFF_LEN,
+            .use_apll = false,
+            .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+            .tx_desc_auto_clear = false,
+            .fixed_mclk = 0
+        };
+        
         i2s_pin_config_t pin_config_out = {
             .bck_io_num = GPIO_NUM_16,
             .ws_io_num = GPIO_NUM_14,
             .data_out_num = GPIO_NUM_2,
-            .data_in_num = -1 //Not used
+            .data_in_num = -1  // Not used for speaker
         };
-        esp_err_t err3 = i2s_driver_install(I2S_NUM_1, &i2s_config_out, 0, NULL);
+
+        esp_err_t err3 = i2s_driver_install(I2S_NUM_1, &i2s_config_out, 0, nullptr);
         esp_err_t err4 = i2s_set_pin(I2S_NUM_1, &pin_config_out);
 
         if (err1 == ESP_OK && err2 == ESP_OK && err3 == ESP_OK && err4 == ESP_OK) {
-            ESP_LOGI("audio_client", "i2s_init() - successful");
+            ESP_LOGI("audio_client", "I2S initialization successful");
             i2sInitialized = true;
         } else {
-            ESP_LOGW("audio_client", "i2s_init() - error");
-            // dsp_error_i2s();
+            ESP_LOGW("audio_client", "I2S initialization failed: mic=%d, pins_mic=%d, spk=%d, pins_spk=%d",
+                     err1, err2, err3, err4);
         }
         i2s_pause();
     }
@@ -147,30 +173,23 @@ void audioTX(LwipUdpClient* socket)
     i2s_read(I2S_NUM_0, &TXaudioBuffer, sizeof(TXaudioBuffer), &bytes_read, max_wait_mic);
 
     if (audio_codec == 0) {
+        // PCMU (u-law) codec
         for (int i = 0; i < AUDIO_BUFFER_LEN; i++) {
             transmitBuffer[i] = linear2ulaw((int16_t)(TXaudioBuffer[i] >> 16));
         }
         TXbufferRendered = true;
     } else if (audio_codec == 8) {
+        // PCMA (a-law) codec
         for (int i = 0; i < AUDIO_BUFFER_LEN; i++) {
-            //debug
-            // std::cout << std::hex << TXaudioBuffer[i] << " - " << std::hex << (int16_t)(TXaudioBuffer[i] >> 15) << std::endl;
-            // std::cout << std::hex << TXaudioBuffer[i] << " - " << std::hex << (int16_t)(TXaudioBuffer[i] >> 16) << std::endl;
-            // std::cout << std::hex << TXaudioBuffer[i] << " - " << std::hex << (int16_t)(TXaudioBuffer[i] >> 17) << std::endl;
-            // std::cout << std::hex << TXaudioBuffer[i] << " - " << std::hex << (int16_t)(TXaudioBuffer[i] >> 18) << std::endl;
-            // std::cout << std::hex << TXaudioBuffer[i] << " - " << std::hex << (int16_t)(TXaudioBuffer[i] >> 19) << std::endl;
-            // std::cout << std::hex << TXaudioBuffer[i] << " - " << std::hex << (int16_t)(TXaudioBuffer[i] >> 20) << std::endl;
-            // std::cout << std::endl << std::endl;
             transmitBuffer[i] = linear2alaw(TXaudioBuffer[i] >> 16);
         }
         TXbufferRendered = true;
     }
 
     if (TXbufferRendered) {
-
         TxBufferT& tx_buffer = socket->get_new_tx_buf();
 
-        //ver = 128; stałe
+        // RTP header: version=2 (128)
         pt = audio_codec;
         if (seq == 65535)
             seq = 256;
@@ -198,7 +217,6 @@ void audioTX(LwipUdpClient* socket)
         }
 
         socket->send_buffered_data();
-
         TXbufferRendered = false;
     }
 }

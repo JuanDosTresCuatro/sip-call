@@ -37,6 +37,7 @@
 
 #include <chrono>
 
+// Statistics object for RTP performance monitoring
 class StatObject {
 public:
     long freeRam;
@@ -50,11 +51,11 @@ StatObject statO = {};
 
 static void rtp_task(void* pvParameters)
 {
-    LwipUdpClient* socket = (LwipUdpClient*)pvParameters;
+    LwipUdpClient* socket = static_cast<LwipUdpClient*>(pvParameters);
     for (;;) {
         if (!socket->is_initialized()) {
-            vTaskDelay(2000 / portTICK_RATE_MS);
-            ESP_LOGI("RTP", "niezainicjowane");
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            ESP_LOGI("RTP", "Socket not initialized");
             i2s_init();
             display_init();
             continue;
@@ -63,23 +64,21 @@ static void rtp_task(void* pvParameters)
         std::string packet = socket->receive(5000);
 
         if (packet.size() > 0) {
-            ESP_LOGV("RTPtask", "Received %d byte", packet.size());
-            if ((int)packet[0] == 128) {                
+            ESP_LOGV("RTPtask", "Received %d bytes", packet.size());
+            if ((int)packet[0] == 128) {  // RTP packet marker
                 std::chrono::high_resolution_clock::time_point begin = std::chrono::high_resolution_clock::now();
                 audioRX(packet);
                 audioTX(socket);
                 std::chrono::high_resolution_clock::time_point end = std::chrono::high_resolution_clock::now();
                 statO.freeRam = esp_get_free_heap_size();
                 std::chrono::duration<double> time_span = std::chrono::duration_cast<std::chrono::duration<double>>(end - begin);
-                statO.processingTime = (double)time_span.count();
-                // std::cout << "duration = " << statO.processingTime << " ms, freeRAM = " << statO.freeRam << std::endl;
+                statO.processingTime = time_span.count();
 
                 if (!statFull) {
                     statistics.push_back(statO);
                     istat++;
                     statO = {};
-                    if (istat == 100)
-                    {
+                    if (istat == 100) {
                         statFull = true;
                     }
                 }
@@ -87,14 +86,12 @@ static void rtp_task(void* pvParameters)
         } else {
             ESP_LOGV("RTPtask", "No received data");
             i2s_pause();
-            if (statFull) 
-            {
-                vTaskDelay(2000 / portTICK_PERIOD_MS);
-                std::cout << "Statistics for 100 packets:" << std::endl;
-                std::cout << " time;freeram" << std::endl;
-                for (int k = 0; k < 100; k++) 
-                {
-                    std::cout << statistics[k].processingTime << ";" << statistics[k].freeRam << std::endl;
+            if (statFull) {
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                ESP_LOGI("RTPtask", "Statistics for 100 packets:");
+                ESP_LOGI("RTPtask", "time;freeram");
+                for (int k = 0; k < 100; k++) {
+                    ESP_LOGI("RTPtask", "%f;%ld", statistics[k].processingTime, statistics[k].freeRam);
                 }
                 istat = 0;
                 statistics.clear();
@@ -129,7 +126,6 @@ class SipClientInt {
 public:
     SipClientInt(const std::string& user, const std::string& pwd, const std::string& server_ip, const std::string& server_port, const std::string& my_ip)
         : m_socket(server_ip, server_port, LOCAL_PORT)
-        // port wyciagnac z pakietu i ip rozmowcy wstawic
         , m_rtp_socket(server_ip, "7078", LOCAL_RTP_PORT)
         , m_server_ip(server_ip)
         , m_user(user)
@@ -148,7 +144,7 @@ public:
         , m_sdp_session_id(0)
         , m_command_event_group(xEventGroupCreate())
     {
-        xTaskCreate(&rtp_task, "rtp_task", 4096, &m_rtp_socket, 4, NULL);
+        xTaskCreate(&rtp_task, "rtp_task", 4096, &m_rtp_socket, 4, nullptr);
     }
 
     ~SipClientInt()
@@ -157,11 +153,7 @@ public:
 
     bool init()
     {
-        // dsp_ok_wifi();
-        // std::cout << rtp_port;
-        // bool result_rtp = m_rtp_socket.init();
         bool result_sip = m_socket.init();
-        // return result_rtp && result_sip;
         return result_sip;
     }
 
@@ -316,9 +308,8 @@ private:
                 m_state = SipState::INVITE_UNAUTH;
                 log_state_transition(SipState::REGISTERED, m_state);
             }
-            //return;
         } else if (m_state == SipState::ERROR) {
-            vTaskDelay(2000 / portTICK_RATE_MS);
+            vTaskDelay(pdMS_TO_TICKS(2000));
             m_sip_sequence_number++;
             m_state = SipState::IDLE;
             log_state_transition(SipState::ERROR, m_state);
@@ -333,7 +324,7 @@ private:
             return;
         }
 
-        //The timeout is a workaround to be able to end a CANCEL request during ring
+        // The timeout is a workaround to be able to end a CANCEL request during ringing
         std::string recv_string = m_socket.receive(SOCKET_RX_TIMEOUT_MSEC);
 
         if (recv_string.empty()) {
@@ -442,10 +433,9 @@ private:
             break;
         case SipState::RINGING:
             if (reply == SipPacket::Status::SESSION_PROGRESS_183) {
-                //TODO parse session progress reply and send appropriate answer
-                //m_state = SipState::ERROR;
+                // Session progress response received - continue ringing
             } else if (reply == SipPacket::Status::OK_200) {
-                //other side picked up, send an ack
+                // Remote party answered - send ACK and start call
                 m_state = SipState::CALL_START;
                 if (m_event_handler) {
                     m_event_handler(SipClientEvent{ SipClientEvent::Event::CALL_START });
@@ -537,7 +527,6 @@ private:
         tx_buffer << "Contact: \"" << m_user << "\" <sip:" << m_user << "@" << m_my_ip << ":" << LOCAL_PORT << ";transport=" << TRANSPORT_LOWER << ">\r\n";
 
         if (!m_response.empty()) {
-            //tx_buffer << "Proxy-Authorization: Digest username=\"" << m_user << "\", realm=\"" << m_realm << "\", nonce=\"" << m_nonce << "\", uri=\"" << m_uri << "\", response=\"" << m_response << "\"\r\n";
             tx_buffer << "Authorization: Digest username=\"" << m_user << "\", realm=\"" << m_realm << "\", nonce=\"" << m_nonce << "\", uri=\"" << m_uri << "\", response=\"" << m_response << "\"\r\n";
         }
         tx_buffer << "Content-Type: application/sdp\r\n";
@@ -548,10 +537,8 @@ private:
                         << "s=sip-client/0.0.1\r\n"
                         << "c=IN IP4 " << m_my_ip << "\r\n"
                         << "t=0 0\r\n"
-                        // << "m=audio " << LOCAL_RTP_PORT << " RTP/AVP 0 8 101\r\n"
                         << "m=audio " << LOCAL_RTP_PORT << " RTP/AVP 8 101\r\n"
                         << "a=sendrecv\r\n"
-                        //<< "a=recvonly\r\n"
                         << "a=rtpmap:101 telephone-event/8000\r\n"
                         << "a=fmtp:101 0-15\r\n"
                         << "a=ptime:20\r\n";
@@ -588,11 +575,10 @@ private:
     }
 
     /**
-     * BYE a pending CALL
-     * ~ todo sikor
-     * To match the CALL, the following parameter must not be changed:
-     * * CSeq
-     * * From tag value
+     * BYE to terminate an active call
+     * To match the call, the following parameters must not be changed:
+     * - CSeq
+     * - From tag value
      */
     void send_sip_bye()
     {
@@ -619,23 +605,8 @@ private:
         TxBufferT& tx_buffer = m_socket.get_new_tx_buf();
         if (m_state == SipState::CALL_START) {
             send_sip_header("ACK", m_to_contact, m_to_uri, tx_buffer);
-            //std::string m_sdp_session_o;
-            //std::string m_sdp_session_s;
-            //std::string m_sdp_session_c;
-            //m_tx_sdp_buffer.clear();
-            //TODO: populate sdp body
-            //m_tx_sdp_buffer << "v=0\r\n"
-            //	              << m_sdp_session_o << "\r\n"
-            //	      << m_sdp_session_s << "\r\n"
-            //	      << m_sdp_session_c << "\r\n"
-            //	      << "t=0 0\r\n";
-            //TODO: copy each m line and select appropriate a line
-            //tx_buffer << "Content-Type: application/sdp\r\n";
-            //tx_buffer << "Content-Length: " << m_tx_sdp_buffer.size() << "\r\n";
-            //tx_buffer << "Allow-Events: telephone-event\r\n";
             tx_buffer << "Content-Length: 0\r\n";
             tx_buffer << "\r\n";
-            //tx_buffer << m_tx_sdp_buffer.data();
         } else {
             send_sip_header("ACK", m_uri, m_to_uri, tx_buffer);
             tx_buffer << "Content-Length: 0\r\n";
